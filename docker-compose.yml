@@ -1,0 +1,68 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: root          # développement seulement : mot de passe fort sur le serveur
+      POSTGRES_DB: rag
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      # pour lancer l'API depuis l'IDE (Windows/IntelliJ) contre cette base ;
+      # 127.0.0.1 : accessible depuis TA machine uniquement (pas depuis le wifi)
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d rag"]
+      interval: 5s
+      retries: 10
+
+  # Interface web de la base : DÉVELOPPEMENT UNIQUEMENT, jamais sur le serveur
+  adminer:
+    image: adminer:4
+    ports:
+      - "127.0.0.1:8081:8080"   # http://localhost:8081, depuis TA machine uniquement
+    environment:
+      ADMINER_DEFAULT_SERVER: db
+    depends_on:
+      - db
+
+  api:
+    build: .
+    env_file: .env
+    environment:
+      PG_CONNECTION: postgresql://postgres:root@db:5432/rag
+      RUN_WORKER_IN_API: "false"
+      # Backend SJDOC lancé sur la machine hôte (npm run start:dev, port 3000).
+      # Dans un conteneur, « localhost » désigne le conteneur lui-même : d'où host.docker.internal.
+      SJDOC_API_URL: ${SJDOC_API_URL:-http://host.docker.internal:3000}
+      STORAGE_DIR: /data/files
+    volumes:
+      - files:/data/files      # fichiers d'origine : partagés avec le worker, conservés entre les rebuilds
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # Migrations (verrouillées : sûres même si le worker démarre en même temps), puis API.
+    command: ["sh", "-c", "python scripts/migrate.py && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers"]
+    ports:
+      - "8000:8000"
+    depends_on:
+      db: { condition: service_healthy }
+
+  worker:
+    build: .
+    env_file: .env
+    environment:
+      PG_CONNECTION: postgresql://postgres:root@db:5432/rag
+      # Le worker ne vérifie pas de droits (contrôlés au dépôt), mais la configuration l'exige.
+      SJDOC_API_URL: ${SJDOC_API_URL:-http://host.docker.internal:3000}
+      STORAGE_DIR: /data/files
+    volumes:
+      - files:/data/files      # le worker lit ici le fichier déposé par l'API pour l'indexer
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command: ["sh", "-c", "python scripts/migrate.py && python -m app.worker_main"]
+    depends_on:
+      db: { condition: service_healthy }
+
+volumes:
+  pgdata:
+  files:
